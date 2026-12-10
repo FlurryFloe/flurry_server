@@ -1,91 +1,71 @@
 const { WebSocketServer } = require("ws");
-const wss = new WebSocketServer({ port: process.env.PORT || 8080 });
+const PORT = process.env.PORT || 8080;
+const wss = new WebSocketServer({ port: PORT });
 
-// rooms[code] = { host: ws, peers: Map<id, ws>, nextId: 2 }
-const rooms = {};
+const lobbies = {}; // { "ABCD": { host: ws, clients: { peerId: ws }, nextId: 2 } }
 
-function generateCode() {
-  let code;
-  do {
-    code = Math.floor(10000 + Math.random() * 90000).toString();
-  } while (rooms[code]);
-  return code;
+function makeCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  let code = "";
+  for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  return lobbies[code] ? makeCode() : code;
 }
 
 wss.on("connection", (ws) => {
-  let currentRoom = null;
-  let myId = 0;
-  ws.isAlive = true;
-
-  ws.on("pong", () => {
-    ws.isAlive = true;
-  });
+  ws.lobby = null;
+  ws.peerId = null;
+  ws.send(JSON.stringify({ type: "connected" }));
 
   ws.on("message", (raw) => {
     let msg;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      return;
+    try { msg = JSON.parse(raw); } catch { return; }
+
+    if (msg.type === "create_lobby") {
+      const code = makeCode();
+      lobbies[code] = { host: ws, clients: { 1: ws }, nextId: 2 };
+      ws.lobby = code;
+      ws.peerId = 1;
+      ws.send(JSON.stringify({ type: "lobby_created", lobby: code }));
     }
 
-    if (msg.type === "create") {
-      const code = generateCode();
-      currentRoom = code;
-      myId = 1;
-      rooms[code] = { host: ws, peers: new Map([[1, ws]]), nextId: 2 };
-      ws.send(JSON.stringify({ type: "created", room: code }));
-    } else if (msg.type === "join") {
-      const room = rooms[msg.room];
-      if (!room) {
-        return ws.send(
-          JSON.stringify({
-            type: "error",
-            reason: "Invalid room code or host offline.",
-          })
-        );
-      }
-      if (room.peers.size >= 4) {
-        return ws.send(
-          JSON.stringify({ type: "error", reason: "Room is full!" })
-        );
-      }
-      currentRoom = msg.room;
-      myId = room.nextId++;
-      room.peers.set(myId, ws);
+    else if (msg.type === "join_lobby") {
+      const code = (msg.lobby || "").toUpperCase();
+      const lobby = lobbies[code];
+      if (!lobby) return ws.send(JSON.stringify({ type: "error", message: "Room not found" }));
 
-      ws.send(JSON.stringify({ type: "joined", room: currentRoom, id: myId }));
-      if (room.host && room.host.readyState === 1) {
-        room.host.send(JSON.stringify({ type: "peer_joined", id: myId }));
+      const id = lobby.nextId++;
+      lobby.clients[id] = ws;
+      ws.lobby = code;
+      ws.peerId = id;
+
+      ws.send(JSON.stringify({ type: "lobby_joined", lobby: code, id }));
+
+      // Tell everyone in the room a new player arrived so they can start WebRTC handshake
+      for (const [otherId, clientWs] of Object.entries(lobby.clients)) {
+        if (Number(otherId) !== id && clientWs.readyState === 1) {
+          clientWs.send(JSON.stringify({ type: "peer_joined", id }));
+        }
       }
-    } else if (["offer", "answer", "candidate"].includes(msg.type)) {
-      const room = rooms[currentRoom];
-      const targetId = Number(msg.to);
-      const target = room?.peers.get(targetId);
-      if (target && target.readyState === 1) {
-        msg.from = myId;
-        target.send(JSON.stringify(msg));
+    }
+
+    // Forward WebRTC offers, answers, and ICE candidates between peers
+    else if (["offer", "answer", "ice"].includes(msg.type)) {
+      const lobby = lobbies[ws.lobby];
+      const targetWs = lobby?.clients[msg.target];
+      if (targetWs && targetWs.readyState === 1) {
+        targetWs.send(JSON.stringify(msg));
       }
     }
   });
 
   ws.on("close", () => {
-    if (!currentRoom || !rooms[currentRoom]) return;
-    if (myId === 1) {
-      delete rooms[currentRoom];
-    } else {
-      rooms[currentRoom].peers.delete(myId);
+    const lobby = lobbies[ws.lobby];
+    if (!lobby) return;
+    delete lobby.clients[ws.peerId];
+    if (ws.peerId === 1 || Object.keys(lobby.clients).length === 0) {
+      delete lobbies[ws.lobby];
     }
   });
 });
 
-// Keep Render WebSocket connections alive
-setInterval(() => {
-  wss.clients.forEach((ws) => {
-    if (!ws.isAlive) return ws.terminate();
-    ws.isAlive = false;
-    ws.ping();
-  });
-}, 25000);
-
-console.log("Signaling server running on port", process.env.PORT || 8080);
+console.log(`Signaling server running on port ${PORT}`);
